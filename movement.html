@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Price Action Scout (Lite)</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <style>
+        body { background-color: #0f172a; color: #f1f5f9; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+        .tap-highlight-transparent { -webkit-tap-highlight-color: transparent; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo, useRef } = React;
+
+        // --- ICONS ---
+        const IconSearch = ({ className }) => <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>;
+        const IconRefresh = ({ className }) => <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>;
+        const IconChevronDown = ({ className }) => <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="m6 9 6 6 6-6"/></svg>;
+        const IconChevronRight = ({ className }) => <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="m9 18 6-6-6-6"/></svg>;
+        const IconArrowUp = ({ className }) => <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>;
+        const IconArrowDown = ({ className }) => <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>;
+
+        // --- ALGORITHMS ---
+        const findSwingPoints = (data, range = 5) => {
+            const swings = [];
+            for (let i = range; i < data.length - range; i++) {
+                const current = data[i];
+                let isSwingHigh = true, isSwingLow = true;
+                for (let j = 1; j <= range; j++) {
+                    if (data[i - j].high > current.high || data[i + j].high > current.high) isSwingHigh = false;
+                    if (data[i - j].low < current.low || data[i + j].low < current.low) isSwingLow = false;
+                }
+                if (isSwingHigh) swings.push({ type: 'resistance', price: current.high, date: current.date });
+                if (isSwingLow) swings.push({ type: 'support', price: current.low, date: current.date });
+            }
+            return swings;
+        };
+
+        const clusterLevels = (swings, thresholdPercent = 1.5) => {
+            if (swings.length === 0) return [];
+            const sorted = [...swings].sort((a, b) => a.price - b.price);
+            const clusters = [];
+            let current = [sorted[0]];
+            for (let i = 1; i < sorted.length; i++) {
+                const swing = sorted[i];
+                const prev = current[current.length - 1];
+                if (((swing.price - prev.price) / prev.price) * 100 <= thresholdPercent) {
+                    current.push(swing);
+                } else {
+                    clusters.push(processCluster(current));
+                    current = [swing];
+                }
+            }
+            clusters.push(processCluster(current));
+            return clusters.sort((a, b) => b.strength - a.strength);
+        };
+
+        const processCluster = (cluster) => {
+            const avgPrice = cluster.reduce((sum, i) => sum + i.price, 0) / cluster.length;
+            const sCount = cluster.filter(x => x.type === 'support').length;
+            const rCount = cluster.filter(x => x.type === 'resistance').length;
+            let type = sCount > rCount * 1.5 ? 'support' : (rCount > sCount * 1.5 ? 'resistance' : 'flip');
+            const sorted = [...cluster].sort((a, b) => a.date - b.date);
+            return { price: avgPrice, type, strength: cluster.length, start: sorted[0].date, end: sorted[sorted.length-1].date, matches: sorted };
+        };
+
+        const calculateSMA = (data, period) => {
+            if (data.length < period) return data;
+            let sum = 0;
+            for(let i=0; i<period; i++) sum += data[i].close;
+            data[period-1][`sma${period}`] = sum/period;
+            for(let i=period; i<data.length; i++) {
+                sum += data[i].close - data[i-period].close;
+                data[i][`sma${period}`] = sum/period;
+            }
+            return data;
+        };
+
+        const calculateRSI = (data, period = 14) => {
+            if (data.length < period) return data;
+            let gains = 0, losses = 0;
+
+            // First RSI calc (Simple Average)
+            for (let i = 1; i <= period; i++) {
+                const change = data[i].close - data[i - 1].close;
+                if (change > 0) gains += change;
+                else losses += Math.abs(change);
+            }
+            
+            let avgGain = gains / period;
+            let avgLoss = losses / period;
+            
+            // Calculate RS and RSI for the first point
+            let rs = avgGain / avgLoss;
+            data[period].rsi = avgLoss === 0 ? 100 : 100 - (100 / (1 + rs));
+
+            // Subsequent RSI (Wilder's Smoothing)
+            for (let i = period + 1; i < data.length; i++) {
+                const change = data[i].close - data[i - 1].close;
+                const currentGain = change > 0 ? change : 0;
+                const currentLoss = change < 0 ? Math.abs(change) : 0;
+
+                avgGain = ((avgGain * (period - 1)) + currentGain) / period;
+                avgLoss = ((avgLoss * (period - 1)) + currentLoss) / period;
+
+                rs = avgGain / avgLoss;
+                data[i].rsi = avgLoss === 0 ? 100 : 100 - (100 / (1 + rs));
+            }
+            return data;
+        };
+
+        // --- COMPONENTS ---
+
+        const SimpleChart = ({ data, levels, showSMA20, showSMA50, showSMA200 }) => {
+            if (!data || data.length === 0) return null;
+            
+            const containerRef = useRef(null);
+            const [width, setWidth] = useState(0);
+            
+            useEffect(() => {
+                if (containerRef.current) setWidth(containerRef.current.offsetWidth);
+                const handleResize = () => setWidth(containerRef.current?.offsetWidth || 0);
+                window.addEventListener('resize', handleResize);
+                return () => window.removeEventListener('resize', handleResize);
+            }, []);
+
+            const height = 200;
+            
+            // Calculate Scale
+            const minPrice = Math.min(...data.map(d => d.low)) * 0.98;
+            const maxPrice = Math.max(...data.map(d => d.high)) * 1.02;
+            const priceRange = maxPrice - minPrice;
+            
+            const getX = (index) => (index / (data.length - 1)) * width;
+            const getY = (price) => height - ((price - minPrice) / priceRange) * height;
+
+            // Generate Path Strings
+            const linePath = data.map((d, i) => `${getX(i)},${getY(d.close)}`).join(' ');
+            const sma20Path = showSMA20 ? data.map((d, i) => d.sma20 ? `${getX(i)},${getY(d.sma20)}` : null).filter(p => p).join(' ') : '';
+            const sma50Path = showSMA50 ? data.map((d, i) => d.sma50 ? `${getX(i)},${getY(d.sma50)}` : null).filter(p => p).join(' ') : '';
+            const sma200Path = showSMA200 ? data.map((d, i) => d.sma200 ? `${getX(i)},${getY(d.sma200)}` : null).filter(p => p).join(' ') : '';
+
+            return (
+                <div ref={containerRef} className="w-full h-[200px] relative mt-4 select-none">
+                    <svg width={width} height={height} className="overflow-visible">
+                        {/* Grid Lines */}
+                        {[0, 0.25, 0.5, 0.75, 1].map(pct => (
+                            <line key={pct} x1="0" y1={height * pct} x2={width} y2={height * pct} stroke="#334155" strokeWidth="1" strokeDasharray="4 4" opacity="0.3" />
+                        ))}
+
+                        {/* Support/Resistance Zones */}
+                        {levels.map((l, i) => (
+                            <g key={i}>
+                                <line 
+                                    x1="0" y1={getY(l.price)} x2={width} y2={getY(l.price)} 
+                                    stroke={l.type === 'resistance' ? '#ef4444' : l.type === 'support' ? '#22c55e' : '#eab308'} 
+                                    strokeWidth={Math.min(l.strength, 3)} 
+                                    strokeOpacity="0.6"
+                                    strokeDasharray="5 3"
+                                />
+                            </g>
+                        ))}
+
+                        {/* Moving Averages */}
+                        {showSMA20 && <polyline points={sma20Path} fill="none" stroke="#fb923c" strokeWidth="1.5" />}
+                        {showSMA50 && <polyline points={sma50Path} fill="none" stroke="#22d3ee" strokeWidth="1.5" />}
+                        {showSMA200 && <polyline points={sma200Path} fill="none" stroke="#c084fc" strokeWidth="1.5" />}
+
+                        {/* Main Price Line */}
+                        <polyline points={linePath} fill="none" stroke="#3b82f6" strokeWidth="2" />
+                    </svg>
+                    
+                    {/* Price Labels on Y-Axis */}
+                    <div className="absolute right-0 top-0 h-full flex flex-col justify-between text-[10px] text-slate-500 pointer-events-none">
+                        <span>${maxPrice.toFixed(0)}</span>
+                        <span>${((maxPrice+minPrice)/2).toFixed(0)}</span>
+                        <span>${minPrice.toFixed(0)}</span>
+                    </div>
+                </div>
+            );
+        };
+
+        const RSIChart = ({ data }) => {
+            if (!data || data.length === 0) return null;
+
+            const containerRef = useRef(null);
+            const [width, setWidth] = useState(0);
+            
+            useEffect(() => {
+                if (containerRef.current) setWidth(containerRef.current.offsetWidth);
+                const handleResize = () => setWidth(containerRef.current?.offsetWidth || 0);
+                window.addEventListener('resize', handleResize);
+                return () => window.removeEventListener('resize', handleResize);
+            }, []);
+
+            const height = 80;
+            const getX = (index) => (index / (data.length - 1)) * width;
+            const getY = (val) => height - (val / 100) * height;
+
+            // Filter for valid RSI points
+            const rsiData = data.map((d, i) => ({ val: d.rsi, x: getX(i) })).filter(d => d.val !== undefined);
+            const path = rsiData.map(d => `${d.x},${getY(d.val)}`).join(' ');
+
+            return (
+                 <div ref={containerRef} className="w-full h-[80px] relative mt-2 select-none">
+                    <div className="absolute top-0 left-0 text-[10px] font-bold text-slate-500">RSI (14)</div>
+                    <svg width={width} height={height} className="overflow-visible">
+                         {/* Zones Background */}
+                         <rect x="0" y={getY(70)} width={width} height={getY(30) - getY(70)} fill="#334155" opacity="0.1" />
+                         
+                         {/* 70/30 Lines */}
+                         <line x1="0" y1={getY(70)} x2={width} y2={getY(70)} stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" opacity="0.3" />
+                         <line x1="0" y1={getY(30)} x2={width} y2={getY(30)} stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" opacity="0.3" />
+
+                         {/* RSI Line */}
+                         <polyline points={path} fill="none" stroke="#a78bfa" strokeWidth="1.5" />
+                    </svg>
+                     <div className="absolute right-0 top-0 h-full flex flex-col justify-between text-[8px] text-slate-600 pointer-events-none pr-1">
+                        <span>100</span>
+                        <span>70</span>
+                        <span>30</span>
+                        <span>0</span>
+                    </div>
+                 </div>
+            );
+        }
+
+        const LevelCard = ({ level, currentPrice }) => {
+            const [isOpen, setIsOpen] = useState(false);
+            const diffPct = ((currentPrice - level.price) / currentPrice) * 100;
+            const isAbove = currentPrice > level.price;
+            
+            const colorClass = level.type === 'resistance' ? 'text-red-400' : level.type === 'support' ? 'text-green-400' : 'text-yellow-400';
+            const borderClass = level.type === 'resistance' ? 'border-red-500' : level.type === 'support' ? 'border-green-500' : 'border-yellow-500';
+
+            return (
+                <div className={`mb-3 bg-slate-900 rounded border-l-4 ${borderClass} overflow-hidden`}>
+                    <div className="p-3 flex justify-between items-center cursor-pointer" onClick={() => setIsOpen(!isOpen)}>
+                        <div>
+                            <div className="flex items-center space-x-2">
+                                <span className={`text-xs font-bold uppercase ${colorClass}`}>{level.type}</span>
+                                <span className="text-[10px] bg-slate-800 px-1.5 rounded text-slate-400">{level.strength} touches</span>
+                            </div>
+                            <div className="text-lg font-mono text-white">${level.price.toFixed(2)}</div>
+                        </div>
+                        <div className="text-right">
+                            <div className="text-xs text-slate-500">Distance</div>
+                            <div className={`text-sm font-medium ${isAbove ? 'text-green-400' : 'text-red-400'}`}>
+                                {Math.abs(diffPct).toFixed(2)}%
+                            </div>
+                        </div>
+                    </div>
+                    {isOpen && (
+                         <div className="bg-slate-950/50 p-2 text-[10px] text-slate-400 border-t border-slate-800">
+                            Active from {new Date(level.start).toLocaleDateString()} to {new Date(level.end).toLocaleDateString()}
+                         </div>
+                    )}
+                </div>
+            );
+        };
+
+        const App = () => {
+            const [symbol, setSymbol] = useState('AAPL');
+            const [inputValue, setInputValue] = useState('AAPL');
+            const [data, setData] = useState([]);
+            const [levels, setLevels] = useState([]);
+            const [loading, setLoading] = useState(false);
+            const [error, setError] = useState(null);
+            
+            const [showSMA20, setShowSMA20] = useState(false);
+            const [showSMA50, setShowSMA50] = useState(false);
+            const [showSMA200, setShowSMA200] = useState(false);
+
+            const apiKey = 'gEZA1HnJ4wGa3bbLcjBluU43hr3T8GKs'; 
+
+            const fetchData = async () => {
+                setLoading(true);
+                setError(null);
+                try {
+                    const res = await fetch(`https://financialmodelingprep.com/stable/historical-price-eod/full?symbol=${inputValue}&apikey=${apiKey}`);
+                    if (!res.ok) throw new Error('API Error');
+                    const json = await res.json();
+                    let hist = json.historical || json;
+                    if (!hist || !hist.length) throw new Error('No data');
+
+                    // Sort Oldest -> Newest
+                    hist = hist.slice().reverse().map(d => ({
+                        ...d,
+                        date: new Date(d.date).getTime(),
+                        high: parseFloat(d.high),
+                        low: parseFloat(d.low),
+                        close: parseFloat(d.close)
+                    }));
+
+                    // Calculate Indicators on full set
+                    hist = calculateSMA(hist, 20);
+                    hist = calculateSMA(hist, 50);
+                    hist = calculateSMA(hist, 200);
+                    hist = calculateRSI(hist, 14);
+
+                    // Slice for view
+                    const viewData = hist.slice(-250);
+                    
+                    // Calc Levels
+                    const swings = findSwingPoints(viewData, 5);
+                    const clusters = clusterLevels(swings, 1.5);
+                    const sigLevels = clusters.filter(l => l.strength >= 2).slice(0, 10);
+
+                    setData(viewData);
+                    setLevels(sigLevels);
+                    setSymbol(inputValue);
+                } catch (e) {
+                    setError(e.message + ". If using file://, API may be blocked.");
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            useEffect(() => { fetchData(); }, []);
+            
+            const handleSubmit = (e) => { e.preventDefault(); fetchData(); };
+
+            const latest = data.length ? data[data.length-1] : null;
+            const currentPrice = latest ? latest.close : 0;
+            const currentRSI = latest && latest.rsi ? latest.rsi : 50;
+            const change = latest ? latest.change : 0;
+            const changePct = latest ? latest.changePercent : 0;
+            
+            const sma20 = latest && latest.sma20;
+            const sma50 = latest && latest.sma50;
+            const sma200 = latest && latest.sma200;
+
+            // Find nearest levels
+            const resistanceLevels = levels.filter(l => l.price > currentPrice).sort((a,b) => a.price - b.price);
+            const supportLevels = levels.filter(l => l.price < currentPrice).sort((a,b) => b.price - a.price);
+            
+            const nearestRes = resistanceLevels[0];
+            const nearestSup = supportLevels[0];
+
+            return (
+                <div className="max-w-md mx-auto min-h-screen bg-slate-950 flex flex-col pb-6">
+                    {/* Header */}
+                    <div className="p-4 bg-slate-900 sticky top-0 z-20 border-b border-slate-800 shadow-lg">
+                        <form onSubmit={handleSubmit} className="flex gap-2">
+                            <div className="relative flex-1">
+                                <IconSearch className="absolute left-3 top-2.5 w-4 h-4 text-slate-500" />
+                                <input 
+                                    value={inputValue} 
+                                    onChange={e => setInputValue(e.target.value.toUpperCase())}
+                                    className="w-full bg-slate-950 border border-slate-700 rounded-lg py-2 pl-9 pr-4 text-sm font-bold focus:outline-none focus:border-blue-500 placeholder-slate-600"
+                                    placeholder="TICKER"
+                                />
+                            </div>
+                            <button type="submit" disabled={loading} className="bg-blue-600 px-4 rounded-lg flex items-center justify-center disabled:opacity-50">
+                                {loading ? <span className="animate-spin h-4 w-4 border-2 border-white border-t-transparent rounded-full"></span> : <IconRefresh className="w-5 h-5" />}
+                            </button>
+                        </form>
+                    </div>
+
+                    {error && <div className="p-4 bg-red-900/20 text-red-400 text-sm text-center">{error}</div>}
+
+                    {!error && data.length > 0 && (
+                        <div className="p-4 flex-1 overflow-y-auto">
+                            {/* Price Card */}
+                            <div className="text-center mb-6">
+                                <h1 className="text-3xl font-black tracking-tight text-white mb-1">${currentPrice.toFixed(2)}</h1>
+                                <div className={`inline-flex items-center px-2 py-1 rounded font-bold text-sm ${change >= 0 ? 'bg-green-500/10 text-green-400' : 'bg-red-500/10 text-red-400'}`}>
+                                    {change >= 0 ? <IconArrowUp className="w-4 h-4 mr-1"/> : <IconArrowDown className="w-4 h-4 mr-1"/>}
+                                    {Math.abs(change).toFixed(2)} ({changePct.toFixed(2)}%)
+                                </div>
+                            </div>
+
+                            {/* Action Status */}
+                            <div className="grid grid-cols-2 gap-3 mb-3">
+                                <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
+                                    <div className="text-[10px] text-slate-500 uppercase font-bold mb-1">RSI (14)</div>
+                                    <div className={`font-mono text-lg ${currentRSI > 70 ? 'text-red-400' : currentRSI < 30 ? 'text-green-400' : 'text-blue-400'}`}>
+                                        {currentRSI.toFixed(2)}
+                                    </div>
+                                    <div className="text-xs text-slate-400">{currentRSI > 70 ? 'Overbought' : currentRSI < 30 ? 'Oversold' : 'Neutral'}</div>
+                                </div>
+                                <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
+                                    <div className="text-[10px] text-slate-500 uppercase font-bold mb-1">Distance to Res</div>
+                                    {nearestRes ? (
+                                        <>
+                                            <div className="text-red-400 font-mono text-lg">${nearestRes.price.toFixed(2)}</div>
+                                            <div className="text-xs text-slate-400">+{((nearestRes.price - currentPrice)/currentPrice*100).toFixed(2)}%</div>
+                                        </>
+                                    ) : <span className="text-slate-600 text-xs">None</span>}
+                                </div>
+                            </div>
+
+                             {/* Moving Averages Values */}
+                            <div className="grid grid-cols-3 gap-2 mb-6">
+                                <div className="bg-slate-900 p-2 rounded-lg border border-slate-800 text-center">
+                                    <div className="text-[10px] text-slate-500 uppercase font-bold mb-1">SMA 20</div>
+                                    <div className="font-mono text-sm text-orange-400">
+                                        {sma20 ? `$${sma20.toFixed(2)}` : '-'}
+                                    </div>
+                                </div>
+                                <div className="bg-slate-900 p-2 rounded-lg border border-slate-800 text-center">
+                                    <div className="text-[10px] text-slate-500 uppercase font-bold mb-1">SMA 50</div>
+                                    <div className="font-mono text-sm text-cyan-400">
+                                        {sma50 ? `$${sma50.toFixed(2)}` : '-'}
+                                    </div>
+                                </div>
+                                <div className="bg-slate-900 p-2 rounded-lg border border-slate-800 text-center">
+                                    <div className="text-[10px] text-slate-500 uppercase font-bold mb-1">SMA 200</div>
+                                    <div className="font-mono text-sm text-purple-400">
+                                        {sma200 ? `$${sma200.toFixed(2)}` : '-'}
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Chart Toggle */}
+                            <div className="mb-4">
+                                <div className="flex gap-2 mb-2 overflow-x-auto no-scrollbar">
+                                    <button onClick={() => setShowSMA20(!showSMA20)} className={`px-3 py-1 text-xs rounded-full border ${showSMA20 ? 'bg-orange-500/20 border-orange-500 text-orange-300' : 'border-slate-700 text-slate-500'}`}>20 SMA</button>
+                                    <button onClick={() => setShowSMA50(!showSMA50)} className={`px-3 py-1 text-xs rounded-full border ${showSMA50 ? 'bg-cyan-500/20 border-cyan-500 text-cyan-300' : 'border-slate-700 text-slate-500'}`}>50 SMA</button>
+                                    <button onClick={() => setShowSMA200(!showSMA200)} className={`px-3 py-1 text-xs rounded-full border ${showSMA200 ? 'bg-purple-500/20 border-purple-500 text-purple-300' : 'border-slate-700 text-slate-500'}`}>200 SMA</button>
+                                </div>
+                                
+                                <div className="bg-slate-900/50 rounded-xl border border-slate-800 p-2">
+                                    <SimpleChart data={data} levels={levels} showSMA20={showSMA20} showSMA50={showSMA50} showSMA200={showSMA200} />
+                                    <div className="mt-2 border-t border-slate-800 pt-2">
+                                         <RSIChart data={data} />
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Level List */}
+                            <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-3 mt-6">Significant Zones</h3>
+                            <div>
+                                {levels.map((l, i) => <LevelCard key={i} level={l} currentPrice={currentPrice} />)}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
